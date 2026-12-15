@@ -10,7 +10,7 @@ OCP is a specification, not a library. Implementations may use any internal arch
 
 ## 1. Protocol overview
 
-OCP communicates over an existing Minecraft connection using a mutually supported transport binding. The transport must provide reliable, ordered, discrete message boundaries. This specification defines the OCP message format, not the Minecraft packet or channel used to carry it. Transport bindings may be specified separately.
+OCP communicates over an existing Minecraft connection using a mutually supported transport binding. The transport must provide reliable, ordered, discrete message boundaries. The Minecraft transport bindings are defined in [Section 5](#5-transport-bindings).
 
 Each transport message contains exactly one OCP message:
 
@@ -259,7 +259,112 @@ OCP does not grant access to files, credentials, executable code, or other clien
 
 New applications SHOULD use `ocp:data` rather than request additional core message IDs. Core additions should be reserved for functionality that genuinely belongs to the protocol itself.
 
-## 5. Implementation examples
+## 5. Transport bindings
+
+All bindings carry one complete OCP binary message, including its numeric message ID, over the existing Minecraft connection. No Base64, JSON, or additional OCP framing is used. The examples below send a version 1 hello (`00 01`) in either direction. Hexadecimal examples show packet fields only, excluding the Minecraft packet ID and outer framing.
+
+### 5.1. Bedrock Edition
+
+Use [`ScriptMessagePacket`](https://mojang.github.io/bedrock-protocol-docs/1.26.51/packets/script-message-packet/) (`0xB1`, decimal 177) with the following fields:
+
+| Field | Minecraft type | OCP value |
+| --- | --- | --- |
+| `MessageId` | String | `ocp:main` |
+| `MessageValue` | String | Raw OCP message bytes |
+
+Both fields are documented as strings. On the wire, each is prefixed by its byte length as a VarUInt. For OCP, `MessageValue` MUST be handled as opaque bytes, not as UTF-8 text.
+
+```text
+ScriptMessagePacket {
+    MessageId: "ocp:main"
+    MessageValue: "\x00\x01"
+}
+```
+
+The escaped value represents two actual bytes, not the literal characters `\x00\x01`. For example, a C++ packet implementation with byte-preserving `std::string` fields could use:
+
+```cpp
+packet.messageId = "ocp:main";
+packet.messageValue = std::string("\x00\x01", 2);
+```
+
+The resulting packet fields are:
+
+```hex
+08 6F 63 70 3A 6D 61 69 6E 02 00 01
+```
+
+Some libraries, such as [gophertunnel](https://github.com/Sandertv/gophertunnel/blob/master/minecraft/protocol/packet/script_message.go), expose the value as a byte array and serialize it with a VarUInt length, matching the [string wire layout](https://github.com/Sandertv/gophertunnel/blob/master/minecraft/protocol/writer.go). Others, such as [CloudburstMC](https://github.com/CloudburstMC/Protocol/blob/3.0/bedrock-codec/src/main/java/org/cloudburstmc/protocol/bedrock/codec/v486/serializer/ScriptMessageSerializer_v486.java), use text string codecs. Arbitrary OCP bytes may contain invalid UTF-8 or embedded nulls. Text conversion, validation, replacement characters, or null termination can therefore corrupt the message.
+
+Implementations MUST use byte-preserving handling for `ocp:main` at every relevant endpoint and proxy. A text-only API that cannot preserve arbitrary bytes is not sufficient for this binding; do not silently substitute Base64 or another encoding. This binding does not imply that the public Bedrock scripting API or `/scriptevent` exposes the required packet access.
+
+### 5.2. Java Edition (1.13 and later)
+
+Use the play-state Plugin Message (`custom_payload`) packet in either direction. Its channel is a namespaced Minecraft identifier, followed by the raw payload occupying the remaining packet bytes.
+
+```text
+CustomPayload {
+    Channel: "ocp:main"
+    Data: [0x00, 0x01]
+}
+```
+
+```hex
+08 6F 63 70 3A 6D 61 69 6E 00 01
+```
+
+Unlike Bedrock, the payload is binary by design and has no separate data length prefix. Modern Java modding APIs may require a registered custom payload codec in both directions; that codec MUST write the OCP bytes directly, without an inner length prefix.
+
+Register `ocp:main` through the platform's supported channel registration mechanism before sending the server hello. For example, with Bukkit-compatible plugin messaging, the client advertises the channel using:
+
+```text
+CustomPayload {
+    Channel: "minecraft:register"
+    Data: [0x6F, 0x63, 0x70, 0x3A, 0x6D, 0x61, 0x69, 0x6E]
+}
+```
+
+The registration payload is the UTF-8 text `ocp:main` as raw bytes, without an inner string length or trailing null. Multiple channel names, if present, are separated by null bytes. Registration is not an OCP hello; the server still initiates the OCP handshake after registration. Platforms using other registration mechanisms may use their native equivalents.
+
+See [Java packet formats](https://minecraft.wiki/w/Java_Edition_protocol/Packets), [plugin channels](https://minecraft.wiki/w/Java_Edition_protocol/Plugin_channels), [Paper plugin messaging](https://docs.papermc.io/paper/dev/plugin-messaging/), and [Fabric networking](https://docs.fabricmc.net/develop/networking).
+
+### 5.3. Java Edition (before 1.13)
+
+Use the legacy play-state Plugin Message packet in either direction, with the case-sensitive channel `OCP` instead of `ocp:main`.
+
+```text
+PluginMessage {
+    Channel: "OCP"
+    Data: [0x00, 0x01]
+}
+```
+
+For Java 1.8 through 1.12.2, the packet fields are:
+
+```hex
+03 4F 43 50 00 01
+```
+
+These versions use a length-prefixed channel string followed by the remaining raw payload. Older versions may have a native payload length field: Java 1.7.x, for example, uses a two-byte big-endian length, so the same fields are `03 4F 43 50 00 02 00 01`. Retain the native framing of the target version; do not add an extra OCP length field.
+
+Where channel registration is required, advertise `OCP` using the legacy `REGISTER` channel:
+
+```text
+PluginMessage {
+    Channel: "REGISTER"
+    Data: [0x4F, 0x43, 0x50]
+}
+```
+
+See the versioned packet definitions for [1.7](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/1.7/proto.yml), [1.8](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/1.8/proto.yml), and [1.12.2](https://github.com/PrismarineJS/minecraft-data/blob/master/data/pc/1.12.2/proto.yml).
+
+### 5.4. Transport requirements
+
+Filter incoming messages by the exact transport channel or identifier before OCP decoding. Use the packet ID, connection state, framing, compression and encryption of the target Minecraft version. The effective OCP message limit is the smaller of the OCP limit and the limits of the transport and platform; modern Java servers commonly limit unknown serverbound custom payloads to 32,767 bytes, for example.
+
+These are draft bindings. Packet layouts and registration conventions are documented, but implementations MUST verify safe negotiation with unsupported peers and end-to-end byte preservation on their target versions before deployment. In particular, a successful hello alone does not demonstrate that a Bedrock codec preserves arbitrary binary data. Test the `ocp:data` vector containing `00 FF` in Section 6 as well.
+
+## 6. Implementation examples
 
 The following hexadecimal vectors include the OCP message ID but exclude the underlying transport framing. Spaces are for readability.
 
